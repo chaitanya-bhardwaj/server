@@ -2422,6 +2422,7 @@ static int read_and_execute(bool interactive)
         // User asked to clear the input.
         sigint_received= 0;
         reset_prompt(&in_string, &ml_comment);
+        ss_comment= SSC_NONE;
         continue;
       }
       // For safety, we always mark this as cleared.
@@ -2452,8 +2453,9 @@ static int read_and_execute(bool interactive)
       Check if line is a mysql command line
       (We want to allow help, print and clear anywhere at line start
     */
-    if ((named_cmds || glob_buffer.is_empty())
-	&& !ml_comment && !in_string && (com= find_command(line)))
+    if ((named_cmds || glob_buffer.is_empty()) &&
+        !ml_comment && !in_string && ss_comment != SSC_HINT &&
+        (com= find_command(line)))
     {
       if ((*com->func)(&glob_buffer,line) > 0)
 	break;
@@ -2634,6 +2636,67 @@ static COMMANDS *find_command(char *name)
 }
 
 
+/*
+  Copy a hint up to and including its first closing marker. Backslashes
+  are literal and even an unmatched quote cannot hide that marker.
+  When joining lines for history, omit comments that would extend over
+  the next line, even if --comments sent them to the server.
+*/
+static char *copy_hint(char *pos, const char *end, char *&out, char *quote,
+                       ss_comment_type *ss_comment, int *line_count= nullptr)
+{
+  while (pos < end)
+  {
+    if (pos[0] == '*' && pos[1] == '/')
+    {
+      *quote= 0;
+      *ss_comment= SSC_NONE;
+      *out++= *pos++;
+      *out++= *pos++;
+      break;
+    }
+#ifdef USE_MB
+    int length;
+    if (charset_info->use_mb() &&
+        (length= my_ismbchar(charset_info, pos, end)))
+    {
+      while (length--)
+        *out++= *pos++;
+      continue;
+    }
+#endif
+    // At the end of a line the NUL stands for the removed newline.
+    if (!*quote && pos[0] == '-' && pos[1] == '-' &&
+        (my_isspace(charset_info, pos[2]) || my_iscntrl(charset_info, pos[2])))
+    {
+      char *start= pos;
+      while (pos < end && *pos != '\n' && !(pos[0] == '*' && pos[1] == '/'))
+        pos++;
+      if (preserve_comments && (!line_count || pos == end || *pos != '\n'))
+      {
+        if (out != start)
+          memmove(out, start, pos - start);
+        out+= pos - start;
+      }
+      continue;
+    }
+    if (*pos == *quote)
+      *quote= 0;
+    else if (!*quote && (*pos == '"' || *pos == '`'))
+      *quote= *pos;
+    if (line_count && *pos == '\n')
+    {
+      (*line_count)++;
+      *out++= *quote ? '\n' : ' ';
+      pos++;
+    }
+    else
+      *out++= *pos++;
+  }
+  return pos;
+}
+
+
 static bool add_line(String &buffer, char *line, size_t line_length,
                      char *in_string, bool *ml_comment,
                      ss_comment_type *ss_comment, bool truncated)
@@ -2662,7 +2725,12 @@ static bool add_line(String &buffer, char *line, size_t line_length,
           buffer.is_empty())
         continue;
     }
-        
+
+    if (*ss_comment == SSC_HINT)
+    {
+      pos= copy_hint(pos, end_of_line, out, in_string, ss_comment) - 1;
+      continue;
+    }
 #ifdef USE_MB
     // Accept multi-byte characters as-is
     int length;
@@ -2750,8 +2818,7 @@ static bool add_line(String &buffer, char *line, size_t line_length,
 	continue;
       }
     }
-    else if (!*ml_comment && !*in_string && *ss_comment != SSC_HINT &&
-             is_prefix(pos, delimiter))
+    else if (!*ml_comment && !*in_string && is_prefix(pos, delimiter))
     {
       // Found a statement. Continue parsing after the delimiter
       pos+= delimiter_length;
@@ -2794,10 +2861,9 @@ static bool add_line(String &buffer, char *line, size_t line_length,
       }
       buffer.length(0);
     }
-    else if (!*ml_comment && *ss_comment != SSC_HINT &&
-             (!*in_string &&
-              (inchar == '#' ||
-               (inchar == '-' && pos[1] == '-' &&
+    else if (!*ml_comment && !*in_string &&
+             (inchar == '#' ||
+              (inchar == '-' && pos[1] == '-' &&
                /*
                  The third byte is either whitespace or is the end of
                  the line -- which would occur only because of the
@@ -2808,7 +2874,7 @@ static bool add_line(String &buffer, char *line, size_t line_length,
                  mysql-test-run cases through the client)
                */
                 ((my_isspace(charset_info,pos[2]) || !pos[2]) ||
-                 (buffer.is_empty() && out == line))))))
+                 (buffer.is_empty() && out == line)))))
     {
       // Flush previously accepted characters
       if (out != line)
@@ -2841,7 +2907,7 @@ static bool add_line(String &buffer, char *line, size_t line_length,
     }
     else if (!*in_string && inchar == '/' && pos[1] == '*' &&
              pos[2] != '!' && !(pos[2] == 'M' && pos[3] == '!') &&
-             pos[2] != '+' && *ss_comment != SSC_HINT)
+             pos[2] != '+')
     {
       if (preserve_comments)
       {
@@ -2883,7 +2949,7 @@ static bool add_line(String &buffer, char *line, size_t line_length,
       {
         if (pos[2] == '!')
           *ss_comment= SSC_CONDITIONAL;
-        else if (pos[2] == '+')
+        else if (!*ml_comment && pos[2] == '+')
           *ss_comment= SSC_HINT;
       }
       else if (!*in_string && *ss_comment != SSC_NONE &&
@@ -2896,7 +2962,7 @@ static bool add_line(String &buffer, char *line, size_t line_length,
       }
       if (inchar == *in_string)
 	*in_string= 0;
-      else if (!*ml_comment && !*in_string && *ss_comment != SSC_HINT &&
+      else if (!*ml_comment && !*in_string &&
 	       (inchar == '\'' || inchar == '"' || inchar == '`'))
 	*in_string= (char) inchar;
       if (!*ml_comment || preserve_comments)
@@ -2913,7 +2979,7 @@ static bool add_line(String &buffer, char *line, size_t line_length,
     uint length=(uint) (out-line);
 
     if (!truncated && (!is_delimiter_command(line, length) ||
-                       (*in_string || *ml_comment)))
+                       *in_string || *ml_comment || *ss_comment == SSC_HINT))
     {
       /* 
         Don't add a new line in case there's a DELIMITER command to be 
@@ -2976,6 +3042,18 @@ static void fix_history(String *final_command)
   /* find out how many lines we have and remove newlines */
   while (*ptr != '\0') 
   {
+    if (!str_char && ptr[0] == '/' && ptr[1] == '*' && ptr[2] == '+')
+    {
+      // Joining lines can only shorten the hint.
+      char *out= fixed_buffer.prep_append(final_command->end() - ptr, 0);
+      if (!out)
+        return;
+      ss_comment_type comment= SSC_HINT;
+      ptr= copy_hint(ptr, final_command->end(), out, &str_char,
+                     &comment, &total_lines);
+      fixed_buffer.length(out - fixed_buffer.ptr());
+      continue;
+    }
     switch (*ptr) {
       /* string character */
     case '"':
