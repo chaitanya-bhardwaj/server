@@ -1,0 +1,17 @@
+--source include/not_embedded.inc
+--source include/have_debug.inc
+
+--echo #
+--echo # MDEV-41521: json_lib: inconsistent OOM handling during parser initialisation
+--echo #
+
+SET @saved_dbug = @@debug_dbug;
+SET debug_dbug='+d,simulate_mem_root_array_oom';
+
+--error ER_OUTOFMEMORY
+SELECT JSON_VALID('{"key": "value"}');
+
+--error ER_OUTOFMEMORY
+SELECT JSON_EXISTS('{"key": "value"}', '$.key');
+
+SET @@debug_dbug= @saved_dbug;

@@ -448,6 +448,9 @@ int mem_root_dynamic_array_init(MEM_ROOT *current_mem_root,
       alloc_increment=init_alloc*2;
   }
 
+  DBUG_EXECUTE_IF("simulate_mem_root_array_oom",
+                  DBUG_SET("+d,simulate_out_of_memory"););
+
   /*
     Since the dynamic array is usable even if allocation fails here malloc
     should not throw an error
